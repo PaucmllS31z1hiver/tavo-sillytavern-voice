@@ -14,6 +14,7 @@ import {
     playInOrder,
     sanitizeReadableText,
     stripReadingBlocks,
+    stripReadingBlocksFromMessage,
     timelinePosition,
     timelineTarget
 } from './core.js';
@@ -90,7 +91,11 @@ let settingsPanel;
 let activeSession = null;
 let audioContext;
 const memoryAudioCache = new Map();
+const memoryReadingCache = new Map();
 const activeCacheWrites = new Set();
+const activeReadingWrites = new Set();
+const pendingMessageSanitization = new Set();
+const messageSanitizationPromises = new Map();
 
 function mergeSettings(defaults, stored) {
     const result = { ...defaults, ...(stored || {}) };
@@ -168,12 +173,11 @@ function updatePromptInjection() {
 }
 
 globalThis.tavoVoicePromptInterceptor = function (chat) {
-    if (!Array.isArray(chat)) return;
+    if (!Array.isArray(chat)) return chat;
     for (const message of chat) {
-        if (message && !message.is_user && typeof message.mes === 'string') {
-            message.mes = stripReadingBlocks(message.mes);
-        }
+        stripReadingBlocksFromMessage(message);
     }
+    return chat;
 };
 
 async function loadSettingsPanel() {
@@ -434,9 +438,10 @@ function openCacheDatabase() {
     if (!globalThis.indexedDB) return Promise.resolve(null);
     if (openCacheDatabase.promise) return openCacheDatabase.promise;
     openCacheDatabase.promise = new Promise(resolve => {
-        const request = indexedDB.open('tavo-voice-player-cache', 1);
+        const request = indexedDB.open('tavo-voice-player-cache', 2);
         request.onupgradeneeded = () => {
             if (!request.result.objectStoreNames.contains('audio')) request.result.createObjectStore('audio');
+            if (!request.result.objectStoreNames.contains('readings')) request.result.createObjectStore('readings');
         };
         request.onsuccess = () => resolve(request.result);
         request.onerror = request.onblocked = () => resolve(null);
@@ -456,6 +461,26 @@ async function readAudioCache(key) {
             resolve(value);
         };
         request.onerror = () => resolve(null);
+    });
+}
+
+function readAudioCacheQuickly(key, signal, timeout = 300) {
+    return new Promise(resolve => {
+        let settled = false;
+        const timer = setTimeout(() => finish(null), timeout);
+        const cleanup = () => {
+            clearTimeout(timer);
+            signal?.removeEventListener('abort', onAbort);
+        };
+        const finish = value => {
+            if (settled) return;
+            settled = true;
+            cleanup();
+            resolve(value);
+        };
+        const onAbort = () => finish(null);
+        signal?.addEventListener('abort', onAbort, { once: true });
+        readAudioCache(key).then(finish, () => finish(null));
     });
 }
 
@@ -491,6 +516,106 @@ async function clearAudioCache() {
         transaction.objectStore('audio').clear();
         transaction.oncomplete = transaction.onerror = transaction.onabort = () => resolve();
     });
+}
+
+function currentChatCacheId() {
+    return String(context.chatId ?? context.chat_metadata?.chat_id ?? context.chat_metadata?.file_name ?? context.name ?? 'current-chat');
+}
+
+async function readingCacheKey(messageIndex, swipeIndex, cleanText) {
+    return [currentChatCacheId(), Number(messageIndex), Number(swipeIndex), await hashText(String(cleanText ?? ''))].join('|');
+}
+
+function readingMemoryKey(messageIndex, swipeIndex, cleanText) {
+    return JSON.stringify([currentChatCacheId(), Number(messageIndex), Number(swipeIndex), String(cleanText ?? '')]);
+}
+
+async function saveReadingCache(messageIndex, swipeIndex, cleanText, rows) {
+    if (!Array.isArray(rows) || !rows.length) return;
+    const value = { rows, text: String(cleanText ?? ''), savedAt: Date.now() };
+    memoryReadingCache.set(readingMemoryKey(messageIndex, swipeIndex, cleanText), value);
+    const key = await readingCacheKey(messageIndex, swipeIndex, cleanText);
+    const db = await openCacheDatabase();
+    if (!db) return;
+    const operation = new Promise(resolve => {
+        const transaction = db.transaction('readings', 'readwrite');
+        transaction.objectStore('readings').put(value, key);
+        transaction.oncomplete = transaction.onerror = transaction.onabort = () => resolve();
+    });
+    activeReadingWrites.add(operation);
+    try { await operation; } finally { activeReadingWrites.delete(operation); }
+}
+
+async function loadReadingCache(messageIndex, swipeIndex, cleanText) {
+    const memoryValue = memoryReadingCache.get(readingMemoryKey(messageIndex, swipeIndex, cleanText));
+    if (memoryValue) return memoryValue;
+    const key = await readingCacheKey(messageIndex, swipeIndex, cleanText);
+    const db = await openCacheDatabase();
+    if (!db) return null;
+    return new Promise(resolve => {
+        const transaction = db.transaction('readings', 'readonly');
+        const request = transaction.objectStore('readings').get(key);
+        request.onsuccess = () => {
+            const value = request.result;
+            if (value?.rows && Array.isArray(value.rows)) {
+                memoryReadingCache.set(readingMemoryKey(messageIndex, swipeIndex, cleanText), value);
+            }
+            resolve(value?.rows && Array.isArray(value.rows) ? value : null);
+        };
+        request.onerror = () => resolve(null);
+    });
+}
+
+function sanitizeCharacterMessage(messageIndex) {
+    const existing = messageSanitizationPromises.get(Number(messageIndex));
+    if (existing) return existing;
+    const message = context.chat?.[Number(messageIndex)];
+    if (!message || message.is_user || message.is_system) return Promise.resolve(false);
+    let changed = false;
+    const sanitize = (rawText, swipeIndex) => {
+        if (typeof rawText !== 'string') return rawText;
+        const reading = extractReading(rawText);
+        if (reading.rows?.length) {
+            void saveReadingCache(messageIndex, swipeIndex, reading.clean, reading.rows)
+                .catch(error => console.debug('Tavo Voice Player: reading cache write failed', error));
+        }
+        changed ||= reading.clean !== rawText;
+        return reading.clean;
+    };
+    if (typeof message.mes === 'string') {
+        message.mes = sanitize(message.mes, Number(message.swipe_id) || 0);
+    }
+    if (Array.isArray(message.swipes)) {
+        message.swipes = message.swipes.map((rawText, index) => sanitize(rawText, index));
+    }
+    const operation = Promise.resolve().then(async () => {
+        if (!changed || typeof context.saveChat !== 'function') return changed;
+        try {
+            await context.saveChat();
+        } catch (error) {
+            console.debug('Tavo Voice Player: cleaned message save failed', error);
+        }
+        return changed;
+    }).finally(() => {
+        if (messageSanitizationPromises.get(Number(messageIndex)) === operation) {
+            messageSanitizationPromises.delete(Number(messageIndex));
+        }
+    });
+    messageSanitizationPromises.set(Number(messageIndex), operation);
+    return operation;
+}
+
+function eventMessageIndex(value) {
+    if (Number.isInteger(value)) return value;
+    if (typeof value === 'string' && /^\d+$/.test(value)) return Number(value);
+    if (value && typeof value === 'object') {
+        for (const key of ['messageId', 'mesId', 'index', 'id']) {
+            const candidate = Number(value[key]);
+            if (Number.isInteger(candidate)) return candidate;
+        }
+        if (value.message) return eventMessageIndex(value.message);
+    }
+    return null;
 }
 
 function hexToBytes(value) {
@@ -623,6 +748,14 @@ async function playBlob(session, blob, startOffset = 0) {
     const url = URL.createObjectURL(blob);
     session.urls.add(url);
     const audio = session.audio;
+    const onLateMetadata = () => {
+        const duration = Number(audio.duration);
+        if (Number.isFinite(duration) && duration > 0 && startOffset > 0 && audio.currentTime < 0.05) {
+            audio.currentTime = toAudioTime(startOffset, sessionTimeline(session).durations[session.currentIndex], duration);
+        }
+        updateAudioProgress(session);
+    };
+    audio.addEventListener('loadedmetadata', onLateMetadata, { once: true });
     const cleanupUrl = () => {
         session.urls.delete(url);
         URL.revokeObjectURL(url);
@@ -630,41 +763,30 @@ async function playBlob(session, blob, startOffset = 0) {
     try {
         audio.src = url;
         audio.load();
-        await new Promise((resolve, reject) => {
-            let settled = false;
-            const cleanup = () => {
-                audio.removeEventListener('loadedmetadata', onLoaded);
-                audio.removeEventListener('error', onError);
-                session.signal.removeEventListener('abort', onAbort);
-            };
-            const finish = error => {
-                if (settled) return;
-                settled = true;
-                cleanup();
-                if (error) reject(error);
-                else resolve();
-            };
-            const onLoaded = () => finish();
-            const onError = () => finish(new Error('浏览器无法读取该音频时长'));
-            const onAbort = () => finish(session.signal.reason ?? new DOMException('Stopped', 'AbortError'));
-            audio.addEventListener('loadedmetadata', onLoaded, { once: true });
-            audio.addEventListener('error', onError, { once: true });
-            session.signal.addEventListener('abort', onAbort, { once: true });
-            if (audio.readyState >= 1) finish();
-        });
-
-        const duration = Number(audio.duration);
-        if (Number.isFinite(duration) && duration > 0) {
-            audio.currentTime = toAudioTime(startOffset, sessionTimeline(session).durations[session.currentIndex], duration);
+        const metadataReady = await waitForAudioMetadata(audio, session.signal);
+        if (metadataReady) {
+            const duration = Number(audio.duration);
+            if (Number.isFinite(duration) && duration > 0) {
+                audio.currentTime = toAudioTime(startOffset, sessionTimeline(session).durations[session.currentIndex], duration);
+            }
         }
+
         session.loadedSegmentIndex = session.currentIndex;
         updateAudioProgress(session);
         await waitForResume(session);
         if (session.signal.aborted) throw session.signal.reason ?? new DOMException('Stopped', 'AbortError');
         await new Promise((resolve, reject) => {
             let settled = false;
+            const onEnded = () => finish();
+            const onPlaying = () => {
+                session.audioStarted = true;
+                setSessionPhase(session, 'playing', '正在播放 ' + session.kind);
+            };
+            const onError = () => finish(new Error('浏览器无法播放该音频格式'));
+            const onAbort = () => finish(session.signal.reason ?? new DOMException('Stopped', 'AbortError'));
             const cleanup = () => {
                 audio.removeEventListener('ended', onEnded);
+                audio.removeEventListener('playing', onPlaying);
                 audio.removeEventListener('error', onError);
                 session.signal.removeEventListener('abort', onAbort);
             };
@@ -677,10 +799,8 @@ async function playBlob(session, blob, startOffset = 0) {
                     reject(error);
                 } else resolve();
             };
-            const onEnded = () => finish();
-            const onError = () => finish(new Error('浏览器无法播放该音频格式'));
-            const onAbort = () => finish(session.signal.reason ?? new DOMException('Stopped', 'AbortError'));
             audio.addEventListener('ended', onEnded, { once: true });
+            audio.addEventListener('playing', onPlaying, { once: true });
             audio.addEventListener('error', onError, { once: true });
             session.signal.addEventListener('abort', onAbort, { once: true });
             session.audioStarted = true;
@@ -690,8 +810,40 @@ async function playBlob(session, blob, startOffset = 0) {
             });
         });
     } finally {
+        audio.removeEventListener('loadedmetadata', onLateMetadata);
         cleanupUrl();
     }
+}
+
+function waitForAudioMetadata(audio, signal, timeout = 1200) {
+    if (audio.readyState >= 1) return Promise.resolve(true);
+    return new Promise((resolve, reject) => {
+        let settled = false;
+        const timer = setTimeout(() => finish(false), timeout);
+        const cleanup = () => {
+            clearTimeout(timer);
+            audio.removeEventListener('loadedmetadata', onLoaded);
+            audio.removeEventListener('error', onError);
+            signal.removeEventListener('abort', onAbort);
+        };
+        const finish = value => {
+            if (settled) return;
+            settled = true;
+            cleanup();
+            resolve(value);
+        };
+        const onLoaded = () => finish(true);
+        const onError = () => finish(false);
+        const onAbort = () => {
+            if (settled) return;
+            settled = true;
+            cleanup();
+            reject(signal.reason ?? new DOMException('Stopped', 'AbortError'));
+        };
+        audio.addEventListener('loadedmetadata', onLoaded, { once: true });
+        audio.addEventListener('error', onError, { once: true });
+        signal.addEventListener('abort', onAbort, { once: true });
+    });
 }
 
 function setProgressDisplay(player, progress, current, total) {
@@ -844,6 +996,16 @@ async function startPlayback(player, messageId, forceRegenerate = false, startTa
     if (!startTarget) setProgressDisplay(player, 0, 0, 0);
 
     const reading = extractReading(rawText);
+    if (!reading.rows?.length) {
+        const stored = await loadReadingCache(Number(messageId), Number(message?.swipe_id) || 0, reading.clean);
+        if (stored?.rows?.length) {
+            reading.rows = stored.rows;
+            reading.hasStructureBlock = true;
+            reading.matchesVisibleProse = true;
+        }
+    } else {
+        void saveReadingCache(Number(messageId), Number(message?.swipe_id) || 0, reading.clean, reading.rows);
+    }
     reading.readable = sanitizeReadableText(reading.clean);
     if (reading.hasStructureBlock && !reading.rows) {
         // A damaged structure block must not stop playback: fall back to the visible text.
@@ -908,18 +1070,17 @@ async function startPlayback(player, messageId, forceRegenerate = false, startTa
                 const key = await hashText(cacheMaterial(segment));
                 if (!forceRegenerate) {
                     try {
-                        const cached = await readAudioCache(key);
+                        const cached = await readAudioCacheQuickly(key, signal);
                         if (cached) return cached;
                     } catch (error) {
                         console.debug('Tavo Voice Player: cache read failed', error);
                     }
                 }
                 const generated = await requestAudio(segment, signal);
-                try {
-                    await storeGeneratedAudio(key, generated);
-                } catch (error) {
+                // Cache persistence must never delay the in-order playback queue.
+                void storeGeneratedAudio(key, generated).catch(error => {
                     console.debug('Tavo Voice Player: cache write failed', error);
-                }
+                });
                 return generated;
             },
             async (blob, segment, index) => {
@@ -1026,8 +1187,10 @@ function handlePlayerAction(event) {
 }
 
 function handleSwipe(messageId) {
-    if (activeSession?.messageId === Number(messageId)) stopSession('切换了回复');
-    setTimeout(() => refreshMessagePlayer(messageId), 0);
+    const index = eventMessageIndex(messageId);
+    if (index === null) return;
+    if (activeSession?.messageId === index) stopSession('切换了回复');
+    setTimeout(() => refreshMessagePlayer(index), 0);
 }
 
 async function initialize() {
@@ -1040,9 +1203,38 @@ async function initialize() {
     }
     const eventTypes = context.eventTypes || {};
     if (context.eventSource && eventTypes.CHARACTER_MESSAGE_RENDERED) {
-        context.eventSource.on(eventTypes.CHARACTER_MESSAGE_RENDERED, messageId => refreshMessagePlayer(messageId));
+        // Only messages announced as newly received are sanitized automatically;
+        // opening an old chat must not rewrite its historical raw replies.
+        const sanitizePendingEvent = event => {
+            const messageId = eventMessageIndex(event);
+            if (messageId === null) return;
+            if (!pendingMessageSanitization.has(messageId)) {
+                refreshMessagePlayer(messageId);
+                return;
+            }
+            pendingMessageSanitization.delete(messageId);
+            return sanitizeCharacterMessage(messageId).finally(() => refreshMessagePlayer(messageId));
+        };
+        context.eventSource.on(eventTypes.CHARACTER_MESSAGE_RENDERED, sanitizePendingEvent);
         context.eventSource.on(eventTypes.MESSAGE_SWIPED, handleSwipe);
-        context.eventSource.on(eventTypes.MESSAGE_UPDATED, messageId => refreshMessagePlayer(messageId));
+        if (eventTypes.MESSAGE_RECEIVED) context.eventSource.on(eventTypes.MESSAGE_RECEIVED, event => {
+            const messageId = eventMessageIndex(event);
+            if (messageId === null) return;
+            pendingMessageSanitization.add(messageId);
+            return sanitizeCharacterMessage(messageId).finally(() => {
+                refreshMessagePlayer(messageId);
+            });
+        });
+        if (eventTypes.MESSAGE_UPDATED) context.eventSource.on(eventTypes.MESSAGE_UPDATED, event => {
+            const messageId = eventMessageIndex(event);
+            if (messageId === null) return;
+            if (!pendingMessageSanitization.has(messageId)) {
+                refreshMessagePlayer(messageId);
+                return;
+            }
+            pendingMessageSanitization.delete(messageId);
+            return sanitizeCharacterMessage(messageId).finally(() => refreshMessagePlayer(messageId));
+        });
         context.eventSource.on(eventTypes.MESSAGE_DELETED, () => {
             if (activeSession) stopSession('消息已删除');
             setTimeout(refreshAllPlayers, 0);
