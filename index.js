@@ -13,7 +13,7 @@ import {
     migratePromptSettings,
     playInOrder,
     sanitizeReadableText,
-    stripReadingBlocks,
+    showReadingBlocks,
     stripReadingBlocksFromMessage,
     timelinePosition,
     timelineTarget
@@ -93,9 +93,7 @@ let audioContext;
 const memoryAudioCache = new Map();
 const memoryReadingCache = new Map();
 const activeCacheWrites = new Set();
-const activeReadingWrites = new Set();
-const pendingMessageSanitization = new Set();
-const messageSanitizationPromises = new Map();
+let playbackRequest = 0;
 
 function mergeSettings(defaults, stored) {
     const result = { ...defaults, ...(stored || {}) };
@@ -427,6 +425,10 @@ async function hashText(value) {
         const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(value));
         return Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, '0')).join('');
     }
+    return shortHash(value);
+}
+
+function shortHash(value) {
     let hash = 2166136261;
     for (let index = 0; index < value.length; index++) {
         hash = Math.imul(hash ^ value.charCodeAt(index), 16777619);
@@ -519,7 +521,8 @@ async function clearAudioCache() {
 }
 
 function currentChatCacheId() {
-    return String(context.chatId ?? context.chat_metadata?.chat_id ?? context.chat_metadata?.file_name ?? context.name ?? 'current-chat');
+    const current = globalThis.SillyTavern.getContext();
+    return String(current.getCurrentChatId?.() ?? current.chatId ?? current.chatMetadata?.chat_id ?? current.name ?? 'current-chat');
 }
 
 async function readingCacheKey(messageIndex, swipeIndex, cleanText) {
@@ -537,17 +540,16 @@ async function saveReadingCache(messageIndex, swipeIndex, cleanText, rows) {
     const key = await readingCacheKey(messageIndex, swipeIndex, cleanText);
     const db = await openCacheDatabase();
     if (!db) return;
-    const operation = new Promise(resolve => {
+    return new Promise(resolve => {
         const transaction = db.transaction('readings', 'readwrite');
         transaction.objectStore('readings').put(value, key);
         transaction.oncomplete = transaction.onerror = transaction.onabort = () => resolve();
     });
-    activeReadingWrites.add(operation);
-    try { await operation; } finally { activeReadingWrites.delete(operation); }
 }
 
 async function loadReadingCache(messageIndex, swipeIndex, cleanText) {
-    const memoryValue = memoryReadingCache.get(readingMemoryKey(messageIndex, swipeIndex, cleanText));
+    const memoryKey = readingMemoryKey(messageIndex, swipeIndex, cleanText);
+    const memoryValue = memoryReadingCache.get(memoryKey);
     if (memoryValue) return memoryValue;
     const key = await readingCacheKey(messageIndex, swipeIndex, cleanText);
     const db = await openCacheDatabase();
@@ -558,7 +560,7 @@ async function loadReadingCache(messageIndex, swipeIndex, cleanText) {
         request.onsuccess = () => {
             const value = request.result;
             if (value?.rows && Array.isArray(value.rows)) {
-                memoryReadingCache.set(readingMemoryKey(messageIndex, swipeIndex, cleanText), value);
+                memoryReadingCache.set(memoryKey, value);
             }
             resolve(value?.rows && Array.isArray(value.rows) ? value : null);
         };
@@ -566,43 +568,73 @@ async function loadReadingCache(messageIndex, swipeIndex, cleanText) {
     });
 }
 
-function sanitizeCharacterMessage(messageIndex) {
-    const existing = messageSanitizationPromises.get(Number(messageIndex));
-    if (existing) return existing;
-    const message = context.chat?.[Number(messageIndex)];
-    if (!message || message.is_user || message.is_system) return Promise.resolve(false);
+// Keep the rows with their own swipe. Status cards can change after generation.
+function readingId(text) {
+    return shortHash(sanitizeReadableText(text).replace(/\s/g, ''));
+}
+
+function prepareReply(index) {
+    const message = context.chat?.[index];
+    if (!message || message.is_user || message.is_system) return;
+    const active = Number(message.swipe_id) || 0;
+    const original = message.mes;
+    const display = message.extra?.display_text;
+    const hide = settings.contextHideStructure;
     let changed = false;
-    const sanitize = (rawText, swipeIndex) => {
-        if (typeof rawText !== 'string') return rawText;
-        const reading = extractReading(rawText);
-        if (reading.rows?.length) {
-            void saveReadingCache(messageIndex, swipeIndex, reading.clean, reading.rows)
-                .catch(error => console.debug('Tavo Voice Player: reading cache write failed', error));
+    const update = (text, swipe) => {
+        if (typeof text !== 'string' || !/MINIMAX_TTS/i.test(text)) return text;
+        const reading = hide ? extractReading(text) : null;
+        const next = hide ? reading.clean : showReadingBlocks(text);
+        if (reading?.rows) {
+            const data = { id: readingId(reading.clean), swipe, rows: reading.rows };
+            if (swipe === active) (message.extra ??= {})[MODULE_NAME] = data;
+            const info = message.swipe_info?.[swipe];
+            if (info) (info.extra ??= {})[MODULE_NAME] = data;
+            void saveReadingCache(index, swipe, reading.clean, reading.rows).catch(console.warn);
         }
-        changed ||= reading.clean !== rawText;
-        return reading.clean;
+        if (next !== text) changed = true;
+        return next;
     };
-    if (typeof message.mes === 'string') {
-        message.mes = sanitize(message.mes, Number(message.swipe_id) || 0);
-    }
+    message.mes = update(original, active);
     if (Array.isArray(message.swipes)) {
-        message.swipes = message.swipes.map((rawText, index) => sanitize(rawText, index));
+        message.swipes = message.swipes.map((text, swipe) => {
+            if (swipe === active && (text === original || /MINIMAX_TTS/i.test(original))) return message.mes;
+            return hide || swipe === active ? update(text, swipe) : text;
+        });
     }
-    const operation = Promise.resolve().then(async () => {
-        if (!changed || typeof context.saveChat !== 'function') return changed;
-        try {
-            await context.saveChat();
-        } catch (error) {
-            console.debug('Tavo Voice Player: cleaned message save failed', error);
+    if (typeof display === 'string' && (/MINIMAX_TTS/i.test(display) || !hide)) {
+        const visible = hide ? extractReading(display).clean : showReadingBlocks(display);
+        const block = message.mes?.match(/\[\[MINIMAX_TTS\]\][\s\S]*?\[\[\/MINIMAX_TTS\]\]/gi)?.at(-1);
+        message.extra.display_text = !hide && block && !/MINIMAX_TTS/i.test(visible)
+            ? visible + '\n' + block : visible;
+        if (message.extra.display_text !== display) changed = true;
+    }
+    if (!changed) return;
+    // A streaming reply can already be on screen when MESSAGE_RECEIVED fires.
+    if (getMessageElement(index)) context.updateMessageBlock?.(index, message);
+    return context.saveChat?.();
+}
+
+async function resolveReading(message, index, text) {
+    const reading = extractReading(text);
+    if (reading.rows || reading.hasStructureBlock) return reading;
+    const swipe = Number(message.swipe_id) || 0;
+    const id = readingId(reading.clean);
+    const alternate = message.swipes?.[swipe];
+    if (alternate && alternate !== text && /MINIMAX_TTS/i.test(alternate)) {
+        const inline = extractReading(alternate);
+        if (inline.rows && readingId(inline.clean) === id) return inline;
+    }
+    for (const extra of [message.extra, message.swipe_info?.[swipe]?.extra]) {
+        const data = extra?.[MODULE_NAME];
+        if (data?.swipe === swipe && data.id === id && Array.isArray(data.rows) && data.rows.length) {
+            return { ...reading, rows: data.rows };
         }
-        return changed;
-    }).finally(() => {
-        if (messageSanitizationPromises.get(Number(messageIndex)) === operation) {
-            messageSanitizationPromises.delete(Number(messageIndex));
-        }
-    });
-    messageSanitizationPromises.set(Number(messageIndex), operation);
-    return operation;
+    }
+    // Compatibility with 0.3.5 replies saved only in IndexedDB.
+    const stored = await loadReadingCache(index, swipe, reading.clean).catch(() => null);
+    if (stored?.rows?.length) reading.rows = stored.rows;
+    return reading;
 }
 
 function eventMessageIndex(value) {
@@ -643,11 +675,22 @@ function decodeAudioString(value, format) {
     }
 }
 
+function isRateLimited(detail) {
+    return /rate[ _-]?limit|too many requests|(?:status_code|code|error)["'\s:=]+1002\b/i.test(detail);
+}
+
+function speechRateError(response) {
+    const retry = response.headers.get('retry-after');
+    const delay = Number.isFinite(Number(retry)) ? Number(retry) * 1000 : Date.parse(retry) - Date.now();
+    return Object.assign(new Error('语音接口限速'), { retryAfter: Math.max(0, delay || 0) });
+}
+
 async function responseToAudioBlob(response) {
     const contentType = response.headers.get('content-type') || '';
     const format = settings.audioFormat;
     if (/json|text\//i.test(contentType)) {
         const body = await response.text();
+        if (isRateLimited(body.slice(0, 1000))) throw speechRateError(response);
         let payload = body;
         try {
             const parsed = JSON.parse(body);
@@ -669,7 +712,32 @@ async function responseToAudioBlob(response) {
     return blob;
 }
 
+// All lanes share one cooldown. Space out the requests that wake up together.
+let nextSpeechRequest = 0;
+let rateLimitedUntil = 0;
 async function requestAudio(segment, signal) {
+    for (let attempt = 0; ; attempt++) {
+        while (nextSpeechRequest > Date.now()) {
+            if (rateLimitedUntil > Date.now() && activeSession?.signal === signal && !activeSession.audioStarted) {
+                setSessionPhase(activeSession, 'loading', '语音限速，等待重试');
+            }
+            await waitMs(nextSpeechRequest - Date.now(), signal);
+        }
+        signal.throwIfAborted();
+        nextSpeechRequest = Date.now() + 200;
+        try {
+            return await fetchSpeech(segment, signal);
+        } catch (error) {
+            if (error.retryAfter === undefined) throw error;
+            const delay = error.retryAfter || [5000, 15000, 40000, 60000][attempt];
+            rateLimitedUntil = Math.max(rateLimitedUntil, Date.now() + delay);
+            nextSpeechRequest = rateLimitedUntil;
+            if (attempt >= 3) throw new Error('语音接口每分钟请求次数已达上限，请稍后再试');
+        }
+    }
+}
+
+async function fetchSpeech(segment, signal) {
     const baseUrl = String(settings.baseUrl || '').trim().replace(/\/+$/, '');
     const response = await fetch(baseUrl + '/audio/speech', {
         method: 'POST',
@@ -681,7 +749,8 @@ async function requestAudio(segment, signal) {
         signal
     });
     if (!response.ok) {
-        const detail = (await response.text()).slice(0, 400);
+        const detail = (await response.text()).slice(0, 1000);
+        if (response.status === 429 || isRateLimited(detail)) throw speechRateError(response);
         throw new Error(response.status + ' ' + (detail || response.statusText));
     }
     return responseToAudioBlob(response);
@@ -742,7 +811,7 @@ async function playPauseSegment(session, seconds, initialElapsed = 0) {
     updateAudioProgress(session);
 }
 
-async function playBlob(session, blob, startOffset = 0) {
+async function playBlob(session, blob, startOffset, playing) {
     await waitForResume(session);
     if (session.signal.aborted) throw session.signal.reason ?? new DOMException('Stopped', 'AbortError');
     const url = URL.createObjectURL(blob);
@@ -763,14 +832,8 @@ async function playBlob(session, blob, startOffset = 0) {
     try {
         audio.src = url;
         audio.load();
-        const metadataReady = await waitForAudioMetadata(audio, session.signal);
-        if (metadataReady) {
-            const duration = Number(audio.duration);
-            if (Number.isFinite(duration) && duration > 0) {
-                audio.currentTime = toAudioTime(startOffset, sessionTimeline(session).durations[session.currentIndex], duration);
-            }
-        }
-
+        // Normal playback does not need duration information. Only seeking does.
+        if (startOffset > 0) await waitForAudioMetadata(audio, session.signal);
         session.loadedSegmentIndex = session.currentIndex;
         updateAudioProgress(session);
         await waitForResume(session);
@@ -779,7 +842,7 @@ async function playBlob(session, blob, startOffset = 0) {
             let settled = false;
             const onEnded = () => finish();
             const onPlaying = () => {
-                session.audioStarted = true;
+                playing();
                 setSessionPhase(session, 'playing', '正在播放 ' + session.kind);
             };
             const onError = () => finish(new Error('浏览器无法播放该音频格式'));
@@ -995,18 +1058,10 @@ async function startPlayback(player, messageId, forceRegenerate = false, startTa
     }
     if (!startTarget) setProgressDisplay(player, 0, 0, 0);
 
-    const reading = extractReading(rawText);
-    if (!reading.rows?.length) {
-        const stored = await loadReadingCache(Number(messageId), Number(message?.swipe_id) || 0, reading.clean);
-        if (stored?.rows?.length) {
-            reading.rows = stored.rows;
-            reading.hasStructureBlock = true;
-            reading.matchesVisibleProse = true;
-        }
-    } else {
-        void saveReadingCache(Number(messageId), Number(message?.swipe_id) || 0, reading.clean, reading.rows);
-    }
-    reading.readable = sanitizeReadableText(reading.clean);
+    const request = ++playbackRequest;
+    const reading = await resolveReading(message, Number(messageId), rawText);
+    if (request !== playbackRequest || context.chat?.[messageId] !== message ||
+        getActiveReplyText(message) !== rawText || !isPlayerVisible(player)) return;
     if (reading.hasStructureBlock && !reading.rows) {
         // A damaged structure block must not stop playback: fall back to the visible text.
         console.warn('Tavo Voice Player: reading structure could not be parsed, using plain text fallback');
@@ -1055,7 +1110,7 @@ async function startPlayback(player, messageId, forceRegenerate = false, startTa
     audio.addEventListener('playing', markPlaying);
     audio.addEventListener('seeked', markPlaying);
     audio.addEventListener('waiting', () => {
-        if (session.audioStarted && !session.paused && !audio.seeking && !audio.ended) {
+        if (audio.currentTime > 0 && session.audioStarted && !session.paused && !audio.seeking && !audio.ended) {
             setSessionPhase(session, 'loading', '正在衔接下一段');
         }
     });
@@ -1083,7 +1138,7 @@ async function startPlayback(player, messageId, forceRegenerate = false, startTa
                 });
                 return generated;
             },
-            async (blob, segment, index) => {
+            async (blob, segment, index, playing) => {
                 if (session.stopped || activeSession !== session) throw new DOMException('Stopped', 'AbortError');
                 session.currentIndex = index;
                 const offset = session.startTarget?.index === index ? session.startTarget.offset : 0;
@@ -1095,16 +1150,17 @@ async function startPlayback(player, messageId, forceRegenerate = false, startTa
                 await waitForResume(session);
                 if (segment.type === 'pause') {
                     setSessionPhase(session, 'playing', '正在播放 ' + session.kind);
+                    playing();
                     await playPauseSegment(session, segment.seconds, offset);
                 } else {
-                    await playBlob(session, blob, offset);
+                    await playBlob(session, blob, offset, playing);
                 }
                 session.audioStarted = false;
                 updateAudioProgress(session);
                 if (index + 1 < segments.length) setSessionPhase(session, 'loading', '正在衔接下一段');
             },
             {
-                concurrency: 10,
+                waitForPlaying: true,
                 startIndex: session.currentIndex,
                 signal: controller.signal,
                 onError: error => controller.abort(error),
@@ -1203,43 +1259,26 @@ async function initialize() {
     }
     const eventTypes = context.eventTypes || {};
     if (context.eventSource && eventTypes.CHARACTER_MESSAGE_RENDERED) {
-        // Only messages announced as newly received are sanitized automatically;
-        // opening an old chat must not rewrite its historical raw replies.
-        const sanitizePendingEvent = event => {
-            const messageId = eventMessageIndex(event);
-            if (messageId === null) return;
-            if (!pendingMessageSanitization.has(messageId)) {
-                refreshMessagePlayer(messageId);
-                return;
-            }
-            pendingMessageSanitization.delete(messageId);
-            return sanitizeCharacterMessage(messageId).finally(() => refreshMessagePlayer(messageId));
+        const refresh = event => {
+            const index = eventMessageIndex(event);
+            if (index !== null) refreshMessagePlayer(index);
         };
-        context.eventSource.on(eventTypes.CHARACTER_MESSAGE_RENDERED, sanitizePendingEvent);
+        context.eventSource.on(eventTypes.CHARACTER_MESSAGE_RENDERED, refresh);
         context.eventSource.on(eventTypes.MESSAGE_SWIPED, handleSwipe);
-        if (eventTypes.MESSAGE_RECEIVED) context.eventSource.on(eventTypes.MESSAGE_RECEIVED, event => {
-            const messageId = eventMessageIndex(event);
-            if (messageId === null) return;
-            pendingMessageSanitization.add(messageId);
-            return sanitizeCharacterMessage(messageId).finally(() => {
-                refreshMessagePlayer(messageId);
-            });
+        if (eventTypes.MESSAGE_RECEIVED) context.eventSource.on(eventTypes.MESSAGE_RECEIVED, async event => {
+            const index = eventMessageIndex(event);
+            if (index === null) return;
+            try { await prepareReply(index); }
+            catch (error) { console.warn('Tavo Voice Player: could not save reply', error); }
+            refreshMessagePlayer(index);
         });
-        if (eventTypes.MESSAGE_UPDATED) context.eventSource.on(eventTypes.MESSAGE_UPDATED, event => {
-            const messageId = eventMessageIndex(event);
-            if (messageId === null) return;
-            if (!pendingMessageSanitization.has(messageId)) {
-                refreshMessagePlayer(messageId);
-                return;
-            }
-            pendingMessageSanitization.delete(messageId);
-            return sanitizeCharacterMessage(messageId).finally(() => refreshMessagePlayer(messageId));
-        });
+        if (eventTypes.MESSAGE_UPDATED) context.eventSource.on(eventTypes.MESSAGE_UPDATED, refresh);
         context.eventSource.on(eventTypes.MESSAGE_DELETED, () => {
             if (activeSession) stopSession('消息已删除');
             setTimeout(refreshAllPlayers, 0);
         });
         context.eventSource.on(eventTypes.CHAT_CHANGED, () => {
+            playbackRequest++;
             if (activeSession) stopSession('切换了聊天');
             updatePromptInjection();
             setTimeout(refreshAllPlayers, 0);
@@ -1248,6 +1287,7 @@ async function initialize() {
     document.addEventListener('click', handlePlayerAction);
 
     const stopWhenLeaving = () => {
+        playbackRequest++;
         if (activeSession) stopSession('已停止');
     };
     document.addEventListener('visibilitychange', () => {

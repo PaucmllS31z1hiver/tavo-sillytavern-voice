@@ -1,6 +1,6 @@
 export const MODULE_NAME = 'tavo_voice_player';
 export const PROMPT_KEY = 'tavo_voice_player_reading_rules';
-export const VERSION = '0.3.5';
+export const VERSION = '0.3.6';
 
 export const SAME_ROLE_PROMPT_RULE = '【同角色连续内容合并】同一个 role_name 的连续正文必须合并：同一角色连续多行、连续多个句子，只能生成同一条记录；同一角色同一情绪下的连续 text 必须合并成一个 text 片段，text_content 要原样保留所有换行和标点。只有角色变化、情绪变化、明确的 pause，或明确的声音/动作边界才能新开记录或片段。不得因为换行、句号或句子数量，把同一角色拆成多条记录或多次语音合成。';
 export const DIALOGUE_TONE_PROMPT_RULE = '【对白语气标签】对白应结合正文、人物状态和上下文主动选择合适的声音标签，并鼓励多用，让朗读有明显变化。“鼓励多用”不是每句固定添加，而是只要上下文已经提供了合理依据，就优先考虑添加合适标签；正文没有直接写“笑了”也不代表不能使用语气。例如上下文明显欢快、人物正在打趣、气氛轻松时，可以使用 chuckle 或 laughs；无奈、释然、疲惫时可以使用 sighs；尴尬开口时可以使用 clear-throat；紧张或急促时可以使用 breath、inhale、exhale 或 pant；惊讶时可以使用 gasps；冷淡嘲讽时可以使用 snorts 或 hissing。明确出现笑了、笑出声、哈哈哈、咳嗽、清嗓、叹气、喘气、吸气、倒吸气、哼唱、冷哼、惊呼等实际声音时，必须在对应对白附近添加匹配标签。声音标签只放在对白的 minimax_segments 中，不得写进 text，不得修改正文，不得让旁白音色发出角色声音。声音标签不等于 emotion，不能因为使用 laughs 或 chuckle 就自动设置 happy，也不能因为使用 sighs 就自动设置 sad。没有场景依据时不添加，同一声音事件不重复添加。';
@@ -135,6 +135,12 @@ function extractRawBlocks(text) {
     }));
 }
 
+// Even with visibility enabled the model may still use an HTML comment.
+export function showReadingBlocks(value) {
+    return value.replace(BLOCK_PATTERNS[0], block =>
+        '[[MINIMAX_TTS]]\n' + blockPayload(block) + '\n[[/MINIMAX_TTS]]');
+}
+
 export function stripReadingBlocks(value) {
     let text = String(value ?? '');
     for (const pattern of BLOCK_PATTERNS) {
@@ -160,6 +166,20 @@ export function stripReadingBlocksFromMessage(message) {
     };
     if (typeof message.mes === 'string') message.mes = clean(message.mes);
     if (Array.isArray(message.swipes)) message.swipes = message.swipes.map(clean);
+    if (message.extra?.[MODULE_NAME] || typeof message.extra?.display_text === 'string') {
+        message.extra = { ...message.extra };
+        delete message.extra[MODULE_NAME];
+        if (typeof message.extra.display_text === 'string') message.extra.display_text = clean(message.extra.display_text);
+    }
+    if (message.swipe_info?.some?.(info => info?.extra?.[MODULE_NAME] || info?.extra?.display_text)) {
+        message.swipe_info = message.swipe_info.map(info => {
+            if (!info?.extra) return info;
+            const extra = { ...info.extra };
+            delete extra[MODULE_NAME];
+            if (typeof extra.display_text === 'string') extra.display_text = clean(extra.display_text);
+            return { ...info, extra };
+        });
+    }
     return changed;
 }
 
@@ -268,11 +288,16 @@ function normalizeRows(raw) {
 
         const derivedText = segments.filter(part => part.type === 'text').map(part => part.text).join('');
         const declaredText = row.text_content ?? row.text ?? row.content ?? row.utterance ?? '';
-        if (derivedText && declaredText && derivedText !== String(declaredText)) return null;
-        const textContent = derivedText || String(declaredText);
+        // A mismatched line must not turn the entire reply into plain narration.
+        const textContent = String(declaredText || derivedText);
+        if (derivedText && derivedText.replace(/\s/g, '') !== textContent.replace(/\s/g, '')) {
+            const emotion = segments.find(part => part.type === 'text')?.emotion ?? null;
+            segments.splice(0, segments.length, { type: 'text', text: textContent, emotion });
+        }
         if (!textContent) continue;
         if (!segments.some(part => part.type === 'text')) {
-            segments.unshift({ type: 'text', text: textContent, emotion: null });
+            const emotion = role === '旁白' ? null : normalizeEmotion(row.emotion_name || row.emotion || row.emotionName);
+            segments.unshift({ type: 'text', text: textContent, emotion });
         }
         normalized.push({
             role_name: role,
@@ -683,7 +708,7 @@ function raceAbort(promise, signal) {
 }
 
 export async function playInOrder(items, load, play, options = {}) {
-    const limit = Math.max(1, Math.min(10, Number(options.concurrency) || 10));
+    const limit = Math.max(1, Math.min(5, Math.floor(Number(options.concurrency) || 5)));
     const signal = options.signal;
     const slots = items.map(() => {
         let resolve;
@@ -697,7 +722,7 @@ export async function playInOrder(items, load, play, options = {}) {
     });
     const startIndex = Math.max(0, Math.min(items.length, Math.floor(Number(options.startIndex) || 0)));
     let next = startIndex;
-    let active = 0;
+    let end = startIndex + (options.waitForPlaying ? 1 : limit);
     let failure = null;
 
     const fail = error => {
@@ -708,9 +733,8 @@ export async function playInOrder(items, load, play, options = {}) {
     };
 
     const pump = () => {
-        while (!failure && !signal?.aborted && active < limit && next < items.length) {
+        while (!failure && !signal?.aborted && next < end && next < items.length) {
             const index = next++;
-            active++;
             Promise.resolve()
                 .then(() => load(items[index], index, signal))
                 .then(value => {
@@ -721,10 +745,6 @@ export async function playInOrder(items, load, play, options = {}) {
                 .catch(error => {
                     if (!signal?.aborted) fail(error);
                     slots[index].reject(failure ?? error);
-                })
-                .finally(() => {
-                    active--;
-                    pump();
                 });
         }
     };
@@ -733,7 +753,14 @@ export async function playInOrder(items, load, play, options = {}) {
     for (let index = startIndex; index < items.length; index++) {
         const value = await raceAbort(slots[index].promise, signal);
         try {
-            await raceAbort(Promise.resolve(play(value, items[index], index)), signal);
+            // Advance the prefetch window on actual playback, never on download.
+            const playing = () => {
+                end = Math.max(end, index + 1 + limit);
+                pump();
+            };
+            if (!options.waitForPlaying) playing();
+            await raceAbort(Promise.resolve(play(value, items[index], index, playing)), signal);
+            playing();
         } catch (error) {
             if (!signal?.aborted) fail(error);
             throw failure ?? error;
