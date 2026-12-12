@@ -17,7 +17,7 @@ import {
     stripReadingBlocksFromMessage,
     timelinePosition,
     timelineTarget
-} from './core.js?v=0.3.7';
+} from './core.js?v=0.3.8';
 
 const DEFAULT_SETTINGS = {
     baseUrl: 'https://www.nengpa.com/v1',
@@ -611,16 +611,24 @@ function savedRows(message, index, swipe, clean) {
 
 function findReading(message, index, rawText, streamText) {
     const reading = extractReading(rawText);
+    // Only the just-finished stream for this exact message and swipe may override
+    // an inline block. A later edit in the editor always takes precedence.
+    if (streamText && streamText !== rawText && /MINIMAX_TTS/i.test(streamText)) {
+        const original = extractReading(streamText);
+        if (original.rows && (!reading.rows || original.rows.length > reading.rows.length)) {
+            return { ...reading, rows: original.rows, payload: original.payload, recovered: true };
+        }
+    }
     if (reading.rows) return reading;
     const swipe = Number(message.swipe_id) || 0;
     const extra = message.extra;
-    const candidates = [streamText, extra?.provider_replay?.text, message.swipes?.[swipe],
+    const candidates = [extra?.provider_replay?.text, message.swipes?.[swipe],
         message.swipe_info?.[swipe]?.extra?.provider_replay?.text, extra?.display_text];
     for (const text of candidates) {
         if (!text || text === rawText || typeof text !== 'string' || !/MINIMAX_TTS/i.test(text)) continue;
         const source = extractReading(text);
         if (!source.rows) continue;
-        if (text !== streamText && readingId(source.clean) !== readingId(reading.clean)) continue;
+        if (readingId(source.clean) !== readingId(reading.clean)) continue;
         return { ...reading, rows: source.rows, payload: source.payload };
     }
     reading.rows = savedRows(message, index, swipe, reading.clean);
@@ -630,7 +638,7 @@ function findReading(message, index, rawText, streamText) {
 function withVisibleBlock(text, reading) {
     if (!reading.rows) return showReadingBlocks(text);
     const visible = showReadingBlocks(text);
-    if (/\[\[MINIMAX_TTS\]\][\s\S]*?\[\[\/MINIMAX_TTS\]\]/i.test(visible) && extractReading(visible).rows) return visible;
+    if (!reading.recovered && /\[\[MINIMAX_TTS\]\][\s\S]*?\[\[\/MINIMAX_TTS\]\]/i.test(visible) && extractReading(visible).rows) return visible;
     const json = reading.payload || JSON.stringify(reading.rows);
     return extractReading(text).clean + '\n[[MINIMAX_TTS]]\n' + json + '\n[[/MINIMAX_TTS]]';
 }
@@ -763,6 +771,10 @@ async function responseToAudioBlob(response) {
     }
     const blob = await response.blob();
     if (blob.size < 100) throw new Error('接口返回的音频为空');
+    // Avoid decoding an entire binary audio file as text before starting playback.
+    const header = new Uint8Array(await blob.slice(0, 4).arrayBuffer());
+    if ((header[0] === 0x52 && header[1] === 0x49 && header[2] === 0x46 && header[3] === 0x46) ||
+        (header[0] === 0x49 && header[1] === 0x44 && header[2] === 0x33) || header[0] === 0xff) return blob;
     const possibleHex = new TextDecoder().decode(await blob.arrayBuffer()).trim();
     const decodedHex = hexToBytes(possibleHex);
     if (decodedHex?.byteLength > 100) {
@@ -774,6 +786,7 @@ async function responseToAudioBlob(response) {
 // All lanes share one cooldown. Space out the requests that wake up together.
 let nextSpeechRequest = 0;
 let rateLimitedUntil = 0;
+let slowRequestsUntil = 0;
 async function requestAudio(segment, signal) {
     for (let attempt = 0; ; attempt++) {
         while (nextSpeechRequest > Date.now()) {
@@ -783,14 +796,17 @@ async function requestAudio(segment, signal) {
             await waitMs(nextSpeechRequest - Date.now(), signal);
         }
         signal.throwIfAborted();
-        nextSpeechRequest = Date.now() + 200;
+        // After an RPM error avoid another five-request burst when cooldown expires.
+        const now = Date.now();
+        nextSpeechRequest = now + (now < slowRequestsUntil ? 2200 : 200);
         try {
             return await fetchSpeech(segment, signal);
         } catch (error) {
             if (error.retryAfter === undefined) throw error;
             const delay = error.retryAfter || [5000, 15000, 40000, 60000][attempt];
             rateLimitedUntil = Math.max(rateLimitedUntil, Date.now() + delay);
-            nextSpeechRequest = rateLimitedUntil;
+            slowRequestsUntil = rateLimitedUntil + 60000;
+            nextSpeechRequest = Math.max(nextSpeechRequest, rateLimitedUntil);
             if (attempt >= 3) throw new Error('语音接口每分钟请求次数已达上限，请稍后再试');
         }
     }
@@ -1135,6 +1151,9 @@ async function startPlayback(player, messageId, forceRegenerate = false, startTa
         return;
     }
 
+    // Pauses occupy time on the scrubber but never count as downloaded clips.
+    let audioCount = 0;
+    const audioNumbers = segments.map(segment => segment.type === 'audio' ? ++audioCount : audioCount);
     const controller = new AbortController();
     const audio = new Audio();
     audio.preload = 'auto';
@@ -1157,7 +1176,7 @@ async function startPlayback(player, messageId, forceRegenerate = false, startTa
         resumeWaiters: [],
         urls: new Set(),
         readyCount: 0,
-        total: segments.length,
+        total: audioCount,
         currentIndex: Math.min(startTarget?.index ?? 0, segments.length - 1),
         pauseElapsed: 0,
         segmentOffset: startTarget?.offset ?? 0,
@@ -1210,7 +1229,7 @@ async function startPlayback(player, messageId, forceRegenerate = false, startTa
                 session.segmentOffset = offset;
                 session.kind = segment.kind === 'narrator' ? '旁白' : '对话';
                 session.segmentLabel = (reading.rows ? '结构 · ' + segment.role : '按正文 · ' + session.kind) +
-                    ' ' + (index + 1) + '/' + segments.length;
+                    (segment.type === 'pause' ? ' · 停顿' : ' ' + audioNumbers[index] + '/' + audioCount);
                 await waitForResume(session);
                 if (segment.type === 'pause') {
                     setSessionPhase(session, 'playing', '正在播放 ' + session.kind);
@@ -1228,9 +1247,9 @@ async function startPlayback(player, messageId, forceRegenerate = false, startTa
                 startIndex: session.currentIndex,
                 signal: controller.signal,
                 onError: error => controller.abort(error),
-                onReady: () => {
-                    if (activeSession !== session || session.signal.aborted) return;
-                    updateReadyCount(player, ++session.readyCount, segments.length);
+                onReady: index => {
+                    if (segments[index].type === 'pause' || activeSession !== session || session.signal.aborted) return;
+                    updateReadyCount(player, ++session.readyCount, audioCount);
                 }
             }
         );
@@ -1248,7 +1267,7 @@ async function startPlayback(player, messageId, forceRegenerate = false, startTa
                 activeSession = null;
                 session.controller.abort();
                 const stopped = error?.name === 'AbortError';
-                updatePlayer(player, 'idle', stopped ? '已停止' : '播放失败', session.readyCount, segments.length);
+                updatePlayer(player, 'idle', stopped ? '已停止' : '播放失败', session.readyCount, audioCount);
                 if (!stopped) {
                     const detail = error instanceof TypeError
                         ? '网络请求失败，请检查 API 地址和跨域 CORS 设置'
@@ -1306,11 +1325,18 @@ function handlePlayerAction(event) {
     }
 }
 
-function handleSwipe(messageId) {
+async function handleSwipe(messageId) {
     pendingStream = null;
     const index = eventMessageIndex(messageId);
     if (index === null) return;
     if (activeSession?.messageId === index) stopSession('切换了回复');
+    // A new swipe starts as a placeholder. Only restore completed alternatives.
+    const message = currentChat()?.[index];
+    const active = Number(message?.swipe_id) || 0;
+    if (message?.swipes?.[active] === message?.mes && message?.mes && !globalThis.SillyTavern.getContext().streamingProcessor) {
+        try { await prepareReply(index); }
+        catch (error) { console.warn('Tavo Voice Player: could not restore swipe', error); }
+    }
     setTimeout(() => refreshMessagePlayer(index), 0);
 }
 
