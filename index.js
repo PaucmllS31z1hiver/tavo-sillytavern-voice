@@ -17,7 +17,7 @@ import {
     stripReadingBlocksFromMessage,
     timelinePosition,
     timelineTarget
-} from './core.js';
+} from './core.js?v=0.3.7';
 
 const DEFAULT_SETTINGS = {
     baseUrl: 'https://www.nengpa.com/v1',
@@ -172,10 +172,14 @@ function updatePromptInjection() {
 
 globalThis.tavoVoicePromptInterceptor = function (chat) {
     if (!Array.isArray(chat)) return chat;
-    for (const message of chat) {
-        stripReadingBlocksFromMessage(message);
+    // Some integrations pass a shallow copy of the array, with live message objects.
+    const outbound = chat === currentChat() ? chat.slice() : chat;
+    for (let i = 0; i < outbound.length; i++) {
+        if (!outbound[i] || outbound[i].is_user || outbound[i].is_system) continue;
+        outbound[i] = { ...outbound[i] };
+        stripReadingBlocksFromMessage(outbound[i]);
     }
-    return chat;
+    return outbound;
 };
 
 async function loadSettingsPanel() {
@@ -222,6 +226,13 @@ function bindSettingsPanel() {
                 ? input.checked
                 : (input.type === 'number' || input.type === 'range' ? Number(input.value) : input.value);
             setPath(settings, path, value);
+            globalThis.SillyTavern.getContext().extensionSettings[MODULE_NAME] = settings;
+            if (path === 'contextHideStructure') {
+                const last = currentChat().findLastIndex(m => m && !m.is_user && !m.is_system);
+                if (last >= 0 && !globalThis.SillyTavern.getContext().streamingProcessor && !pendingStream) {
+                    void prepareReply(last).catch(console.warn);
+                }
+            }
             if (input.type === 'range') updateRangeOutput(path, input.value);
             if (path === 'playbackMode') {
                 for (const player of document.querySelectorAll('.tavo-st-player[data-state="idle"]')) {
@@ -337,7 +348,7 @@ function createPlayer() {
 
 function refreshMessagePlayer(messageId) {
     const index = Number(messageId);
-    const message = context.chat?.[index];
+    const message = currentChat()?.[index];
     const element = getMessageElement(messageId);
     if (!message || !element || message.is_user || message.is_system || element.getAttribute('is_user') === 'true') return;
     const block = element.querySelector('.mes_block');
@@ -354,7 +365,7 @@ function refreshMessagePlayer(messageId) {
 }
 
 function refreshAllPlayers() {
-    for (let index = 0; index < (context.chat?.length || 0); index++) {
+    for (let index = 0; index < (currentChat()?.length || 0); index++) {
         refreshMessagePlayer(index);
     }
 }
@@ -520,6 +531,10 @@ async function clearAudioCache() {
     });
 }
 
+function currentChat() {
+    return globalThis.SillyTavern.getContext().chat;
+}
+
 function currentChatCacheId() {
     const current = globalThis.SillyTavern.getContext();
     return String(current.getCurrentChatId?.() ?? current.chatId ?? current.chatMetadata?.chat_id ?? current.name ?? 'current-chat');
@@ -573,65 +588,109 @@ function readingId(text) {
     return shortHash(sanitizeReadableText(text).replace(/\s/g, ''));
 }
 
-function prepareReply(index) {
-    const message = context.chat?.[index];
-    if (!message || message.is_user || message.is_system) return;
+// TauriTavern sends cumulative text before AI_OUTPUT regex and sentence trimming.
+// Keep just the latest string, scoped to this message and this particular swipe.
+let pendingStream = null;
+const awaitingRender = new WeakMap();
+function captureStream(text) {
+    const { chat, streamingProcessor: stream } = globalThis.SillyTavern.getContext();
+    const index = stream?.messageId ?? chat.length - 1;
+    const message = chat[index];
+    if (typeof text !== 'string' || !message || message.is_user || message.is_system || stream?.type === 'impersonate') return;
+    pendingStream = { message, swipe: Number(message.swipe_id) || 0, text };
+}
+
+function savedRows(message, index, swipe, clean) {
+    const id = readingId(clean);
+    for (const extra of [message.extra, message.swipe_info?.[swipe]?.extra]) {
+        const data = extra?.[MODULE_NAME];
+        if (data?.swipe === swipe && data.id === id && data.rows?.length) return data.rows;
+    }
+    return memoryReadingCache.get(readingMemoryKey(index, swipe, clean))?.rows;
+}
+
+function findReading(message, index, rawText, streamText) {
+    const reading = extractReading(rawText);
+    if (reading.rows) return reading;
+    const swipe = Number(message.swipe_id) || 0;
+    const extra = message.extra;
+    const candidates = [streamText, extra?.provider_replay?.text, message.swipes?.[swipe],
+        message.swipe_info?.[swipe]?.extra?.provider_replay?.text, extra?.display_text];
+    for (const text of candidates) {
+        if (!text || text === rawText || typeof text !== 'string' || !/MINIMAX_TTS/i.test(text)) continue;
+        const source = extractReading(text);
+        if (!source.rows) continue;
+        if (text !== streamText && readingId(source.clean) !== readingId(reading.clean)) continue;
+        return { ...reading, rows: source.rows, payload: source.payload };
+    }
+    reading.rows = savedRows(message, index, swipe, reading.clean);
+    return reading;
+}
+
+function withVisibleBlock(text, reading) {
+    if (!reading.rows) return showReadingBlocks(text);
+    const visible = showReadingBlocks(text);
+    if (/\[\[MINIMAX_TTS\]\][\s\S]*?\[\[\/MINIMAX_TTS\]\]/i.test(visible) && extractReading(visible).rows) return visible;
+    const json = reading.payload || JSON.stringify(reading.rows);
+    return extractReading(text).clean + '\n[[MINIMAX_TTS]]\n' + json + '\n[[/MINIMAX_TTS]]';
+}
+
+async function prepareReply(index, streamText) {
+    const message = currentChat()?.[index];
+    if (!message || message.is_user || message.is_system || typeof message.mes !== 'string') return;
     const active = Number(message.swipe_id) || 0;
     const original = message.mes;
-    const display = message.extra?.display_text;
     const hide = settings.contextHideStructure;
     let changed = false;
+    let savedNewRows = false;
     const update = (text, swipe) => {
-        if (typeof text !== 'string' || !/MINIMAX_TTS/i.test(text)) return text;
-        const reading = hide ? extractReading(text) : null;
-        const next = hide ? reading.clean : showReadingBlocks(text);
-        if (reading?.rows) {
+        const reading = swipe === active ? findReading(message, index, text, streamText) : extractReading(text);
+        if (!reading.rows && !reading.hasStructureBlock) return text;
+        if (reading.rows) {
             const data = { id: readingId(reading.clean), swipe, rows: reading.rows };
-            if (swipe === active) (message.extra ??= {})[MODULE_NAME] = data;
+            if (swipe === active) {
+                savedNewRows = message.extra?.[MODULE_NAME]?.rows !== reading.rows;
+                (message.extra ??= {})[MODULE_NAME] = data;
+            }
             const info = message.swipe_info?.[swipe];
             if (info) (info.extra ??= {})[MODULE_NAME] = data;
             void saveReadingCache(index, swipe, reading.clean, reading.rows).catch(console.warn);
+        }
+        const next = hide ? reading.clean : withVisibleBlock(text, reading);
+        for (const extra of [swipe === active && message.extra, message.swipe_info?.[swipe]?.extra]) {
+            const display = extra?.display_text;
+            if (typeof display !== 'string') continue;
+            const visible = hide ? extractReading(display).clean : withVisibleBlock(display, reading);
+            if (display !== visible) {
+                extra.display_text = visible;
+                changed = true;
+            }
         }
         if (next !== text) changed = true;
         return next;
     };
     message.mes = update(original, active);
     if (Array.isArray(message.swipes)) {
-        message.swipes = message.swipes.map((text, swipe) => {
-            if (swipe === active && (text === original || /MINIMAX_TTS/i.test(original))) return message.mes;
-            return hide || swipe === active ? update(text, swipe) : text;
+        if (message.mes !== original || /MINIMAX_TTS/i.test(message.mes) ||
+            (hide && /MINIMAX_TTS/i.test(message.swipes[active]) && readingId(message.swipes[active]) === readingId(original))) {
+            if (message.swipes[active] !== message.mes) changed = true;
+            message.swipes[active] = message.mes;
+        }
+        if (hide) message.swipes.forEach((text, swipe) => {
+            if (swipe !== active && typeof text === 'string' && /MINIMAX_TTS/i.test(text)) message.swipes[swipe] = update(text, swipe);
         });
     }
-    if (typeof display === 'string' && (/MINIMAX_TTS/i.test(display) || !hide)) {
-        const visible = hide ? extractReading(display).clean : showReadingBlocks(display);
-        const block = message.mes?.match(/\[\[MINIMAX_TTS\]\][\s\S]*?\[\[\/MINIMAX_TTS\]\]/gi)?.at(-1);
-        message.extra.display_text = !hide && block && !/MINIMAX_TTS/i.test(visible)
-            ? visible + '\n' + block : visible;
-        if (message.extra.display_text !== display) changed = true;
+    if (changed) {
+        if (getMessageElement(index)) context.updateMessageBlock?.(index, message);
+        refreshMessagePlayer(index);
     }
-    if (!changed) return;
-    // A streaming reply can already be on screen when MESSAGE_RECEIVED fires.
-    if (getMessageElement(index)) context.updateMessageBlock?.(index, message);
-    return context.saveChat?.();
+    if (changed || savedNewRows) await context.saveChat?.();
 }
 
 async function resolveReading(message, index, text) {
-    const reading = extractReading(text);
-    if (reading.rows || reading.hasStructureBlock) return reading;
+    const reading = findReading(message, index, text);
+    if (reading.rows) return reading;
     const swipe = Number(message.swipe_id) || 0;
-    const id = readingId(reading.clean);
-    const alternate = message.swipes?.[swipe];
-    if (alternate && alternate !== text && /MINIMAX_TTS/i.test(alternate)) {
-        const inline = extractReading(alternate);
-        if (inline.rows && readingId(inline.clean) === id) return inline;
-    }
-    for (const extra of [message.extra, message.swipe_info?.[swipe]?.extra]) {
-        const data = extra?.[MODULE_NAME];
-        if (data?.swipe === swipe && data.id === id && Array.isArray(data.rows) && data.rows.length) {
-            return { ...reading, rows: data.rows };
-        }
-    }
-    // Compatibility with 0.3.5 replies saved only in IndexedDB.
     const stored = await loadReadingCache(index, swipe, reading.clean).catch(() => null);
     if (stored?.rows?.length) reading.rows = stored.rows;
     return reading;
@@ -841,15 +900,19 @@ async function playBlob(session, blob, startOffset, playing) {
         await new Promise((resolve, reject) => {
             let settled = false;
             const onEnded = () => finish();
-            const onPlaying = () => {
+            // WebViews can report 'playing' while the device is still buffering.
+            // Start the audio immediately, then open prefetch once its clock moves.
+            const initialTime = audio.currentTime;
+            const onProgress = () => {
+                if (audio.paused || audio.seeking || audio.currentTime <= initialTime) return;
+                audio.removeEventListener('timeupdate', onProgress);
                 playing();
-                setSessionPhase(session, 'playing', '正在播放 ' + session.kind);
             };
             const onError = () => finish(new Error('浏览器无法播放该音频格式'));
             const onAbort = () => finish(session.signal.reason ?? new DOMException('Stopped', 'AbortError'));
             const cleanup = () => {
                 audio.removeEventListener('ended', onEnded);
-                audio.removeEventListener('playing', onPlaying);
+                audio.removeEventListener('timeupdate', onProgress);
                 audio.removeEventListener('error', onError);
                 session.signal.removeEventListener('abort', onAbort);
             };
@@ -863,11 +926,11 @@ async function playBlob(session, blob, startOffset, playing) {
                 } else resolve();
             };
             audio.addEventListener('ended', onEnded, { once: true });
-            audio.addEventListener('playing', onPlaying, { once: true });
+            audio.addEventListener('timeupdate', onProgress);
             audio.addEventListener('error', onError, { once: true });
             session.signal.addEventListener('abort', onAbort, { once: true });
             session.audioStarted = true;
-            setSessionPhase(session, 'playing', '正在播放 ' + session.kind);
+            setSessionPhase(session, 'loading', '正在启动音频');
             playSessionAudio(session, error => {
                 if (activeSession === session) finish(error);
             });
@@ -1030,7 +1093,7 @@ function togglePause(session) {
 }
 
 async function startPlayback(player, messageId, forceRegenerate = false, startTarget = null) {
-    const message = context.chat?.[Number(messageId)];
+    const message = currentChat()?.[Number(messageId)];
     const rawText = getActiveReplyText(message);
     if (!rawText.trim()) {
         notifyError('这条回复没有可朗读的文字');
@@ -1060,7 +1123,7 @@ async function startPlayback(player, messageId, forceRegenerate = false, startTa
 
     const request = ++playbackRequest;
     const reading = await resolveReading(message, Number(messageId), rawText);
-    if (request !== playbackRequest || context.chat?.[messageId] !== message ||
+    if (request !== playbackRequest || currentChat()?.[messageId] !== message ||
         getActiveReplyText(message) !== rawText || !isPlayerVisible(player)) return;
     if (reading.hasStructureBlock && !reading.rows) {
         // A damaged structure block must not stop playback: fall back to the visible text.
@@ -1086,7 +1149,7 @@ async function startPlayback(player, messageId, forceRegenerate = false, startTa
         timeline: startTarget?.timeline,
         phase: 'loading',
         title: startTarget ? '正在跳转播放位置' : '正在准备语音',
-        segmentLabel: playbackModeLabel(),
+        segmentLabel: reading.rows ? '按朗读结构' : (reading.hasStructureBlock ? '结构损坏 · 按正文' : '未找到结构 · 按正文'),
         controller,
         signal: controller.signal,
         stopped: false,
@@ -1146,7 +1209,8 @@ async function startPlayback(player, messageId, forceRegenerate = false, startTa
                 session.pauseElapsed = offset;
                 session.segmentOffset = offset;
                 session.kind = segment.kind === 'narrator' ? '旁白' : '对话';
-                session.segmentLabel = session.kind + ' ' + (index + 1) + '/' + segments.length;
+                session.segmentLabel = (reading.rows ? '结构 · ' + segment.role : '按正文 · ' + session.kind) +
+                    ' ' + (index + 1) + '/' + segments.length;
                 await waitForResume(session);
                 if (segment.type === 'pause') {
                     setSessionPhase(session, 'playing', '正在播放 ' + session.kind);
@@ -1243,6 +1307,7 @@ function handlePlayerAction(event) {
 }
 
 function handleSwipe(messageId) {
+    pendingStream = null;
     const index = eventMessageIndex(messageId);
     if (index === null) return;
     if (activeSession?.messageId === index) stopSession('切换了回复');
@@ -1259,16 +1324,39 @@ async function initialize() {
     }
     const eventTypes = context.eventTypes || {};
     if (context.eventSource && eventTypes.CHARACTER_MESSAGE_RENDERED) {
+        if (eventTypes.GENERATION_STARTED) context.eventSource.on(eventTypes.GENERATION_STARTED, (_type, _opts, dryRun) => {
+            if (!dryRun) pendingStream = null;
+        });
+        if (eventTypes.STREAM_TOKEN_RECEIVED) context.eventSource.on(eventTypes.STREAM_TOKEN_RECEIVED, captureStream);
         const refresh = event => {
             const index = eventMessageIndex(event);
             if (index !== null) refreshMessagePlayer(index);
         };
-        context.eventSource.on(eventTypes.CHARACTER_MESSAGE_RENDERED, refresh);
+        context.eventSource.on(eventTypes.CHARACTER_MESSAGE_RENDERED, async event => {
+            // Other extensions can rewrite mes/display_text between receipt and final render.
+            const index = eventMessageIndex(event);
+            if (index === null) return;
+            const message = currentChat()?.[index];
+            if (message && awaitingRender.get(message) === (message.swipe_id ?? 0)) {
+                awaitingRender.delete(message);
+                const missing = text => typeof text === 'string' && !text.includes('[[MINIMAX_TTS]]');
+                if (!settings.contextHideStructure && (missing(message.mes) || missing(message.extra?.display_text))) {
+                    try { await prepareReply(index); }
+                    catch (error) { console.warn('Tavo Voice Player: final render failed', error); }
+                }
+            }
+            refreshMessagePlayer(index);
+        });
         context.eventSource.on(eventTypes.MESSAGE_SWIPED, handleSwipe);
         if (eventTypes.MESSAGE_RECEIVED) context.eventSource.on(eventTypes.MESSAGE_RECEIVED, async event => {
             const index = eventMessageIndex(event);
             if (index === null) return;
-            try { await prepareReply(index); }
+            const message = currentChat()?.[index];
+            const stream = pendingStream;
+            const matches = stream && stream.message === message && stream.swipe === (Number(message?.swipe_id) || 0);
+            if (matches) pendingStream = null;
+            if (message && !message.is_user && !message.is_system) awaitingRender.set(message, message.swipe_id ?? 0);
+            try { await prepareReply(index, matches ? stream.text : undefined); }
             catch (error) { console.warn('Tavo Voice Player: could not save reply', error); }
             refreshMessagePlayer(index);
         });
@@ -1278,6 +1366,7 @@ async function initialize() {
             setTimeout(refreshAllPlayers, 0);
         });
         context.eventSource.on(eventTypes.CHAT_CHANGED, () => {
+            pendingStream = null;
             playbackRequest++;
             if (activeSession) stopSession('切换了聊天');
             updatePromptInjection();
