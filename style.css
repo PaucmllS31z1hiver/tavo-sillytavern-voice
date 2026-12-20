@@ -307,27 +307,44 @@
 .tavo-st-scrubber {
     position: relative;
     height: 24px;
+    overflow: clip;
+    overflow-clip-margin: 6px;
 }
 
 .tavo-st-rail {
-    --tavo-progress: 0%;
     position: absolute;
     inset: 10px 7px;
     border-radius: 999px;
-    background-image: linear-gradient(to right,
-        var(--tavo-green) var(--tavo-progress),
-        color-mix(in srgb, var(--tavo-green) 20%, transparent) var(--tavo-progress));
+    background: color-mix(in srgb, var(--tavo-green) 20%, transparent);
     pointer-events: none;
 }
 
-.tavo-st-rail::after {
+.tavo-st-fill,
+.tavo-st-position {
+    position: absolute;
+    inset: 0;
+    transition: none !important;
+}
+
+.tavo-st-fill {
+    background: var(--tavo-green);
+    border-radius: inherit;
+    transform-origin: left;
+    transform: scaleX(0);
+}
+
+.tavo-st-player[data-state="playing"] :is(.tavo-st-fill, .tavo-st-position) {
+    will-change: transform;
+}
+
+.tavo-st-position::after {
     content: '';
     position: absolute;
     box-sizing: border-box;
     width: 14px;
     height: 14px;
     top: 50%;
-    left: var(--tavo-progress);
+    left: 0;
     transform: translate(-50%, -50%);
     border: 2px solid #fff;
     border-radius: 50%;
@@ -335,7 +352,7 @@
     box-shadow: 0 1px 4px rgba(0, 0, 0, 0.24);
 }
 
-.tavo-st-scrubber:focus-within:has(.tavo-st-progress:focus-visible) .tavo-st-rail::after {
+.tavo-st-scrubber:focus-within:has(.tavo-st-progress:focus-visible) .tavo-st-position::after {
     outline: 2px solid currentColor;
     outline-offset: 2px;
 }
@@ -407,6 +424,37 @@
 
 .tavo-st-menu button:hover {
     background: color-mix(in srgb, currentColor 10%, transparent);
+}
+
+@media (prefers-reduced-motion: no-preference) {
+    .tavo-st-player :is(.tavo-st-play, .tavo-st-more),
+    #tavo_voice_settings .menu_button {
+        transition: transform 100ms ease-out;
+    }
+
+    .tavo-st-player :is(.tavo-st-play, .tavo-st-more):active,
+    #tavo_voice_settings .menu_button:active {
+        transform: scale(0.94);
+        transition-duration: 55ms;
+    }
+
+    .tavo-st-position::after {
+        transition: transform 90ms ease-out;
+    }
+
+    .tavo-st-player[data-seeking="true"] .tavo-st-position::after {
+        transform: translate(-50%, -50%) scale(1.2);
+    }
+
+    .tavo-st-menu:not([hidden]) {
+        transform-origin: bottom right;
+        animation: tavo-menu-open 120ms ease-out;
+    }
+}
+
+@keyframes tavo-menu-open {
+    from { opacity: 0; transform: translateY(3px) scale(0.98); }
+    to { opacity: 1; transform: none; }
 }
 
 @media (max-width: 640px) {

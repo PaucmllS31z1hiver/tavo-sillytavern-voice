@@ -17,7 +17,7 @@ import {
     stripReadingBlocksFromMessage,
     timelinePosition,
     timelineTarget
-} from './core.js?v=0.3.8';
+} from './core.js?v=0.3.9';
 
 const DEFAULT_SETTINGS = {
     baseUrl: 'https://www.nengpa.com/v1',
@@ -307,6 +307,8 @@ function playbackModeLabel() {
     return { narrator: '仅旁白', dialogue: '仅角色对话' }[settings.playbackMode] || '旁白 + 对话';
 }
 
+const playerViews = new WeakMap();
+
 function createPlayer() {
     const root = document.createElement('div');
     root.className = 'tavo-st-player';
@@ -315,7 +317,8 @@ function createPlayer() {
         '<button class="tavo-st-play" type="button" data-action="play" data-icon="play" title="播放语音" aria-label="播放语音"></button>',
         '<div class="tavo-st-body">',
         '<div class="tavo-st-head"><span class="tavo-st-title">语音朗读</span><span class="tavo-st-time">0:00 / 0:00</span></div>',
-        '<div class="tavo-st-scrubber"><div class="tavo-st-rail" aria-hidden="true"></div>',
+        '<div class="tavo-st-scrubber"><div class="tavo-st-rail" aria-hidden="true">',
+        '<div class="tavo-st-fill"></div><div class="tavo-st-position"></div></div>',
         '<input class="tavo-st-progress" type="range" min="0" max="100" step="0.1" value="0" aria-label="拖动调整整段回复的播放进度" disabled></div>',
         '<div class="tavo-st-foot"><span class="tavo-st-detail"></span><span class="tavo-st-ready"></span></div>',
         '</div>',
@@ -328,6 +331,12 @@ function createPlayer() {
     ].join('');
     root.querySelector('.tavo-st-detail').textContent = playbackModeLabel();
     const track = root.querySelector('.tavo-st-progress');
+    playerViews.set(root, {
+        track,
+        fill: root.querySelector('.tavo-st-fill'),
+        thumb: root.querySelector('.tavo-st-position'),
+        clock: root.querySelector('.tavo-st-time')
+    });
     track.addEventListener('pointerdown', () => { root.dataset.seeking = 'true'; });
     track.addEventListener('input', () => previewTimeline(root));
     track.addEventListener('pointerup', () => {
@@ -346,46 +355,55 @@ function createPlayer() {
     return root;
 }
 
-function refreshMessagePlayer(messageId) {
+function refreshMessagePlayer(messageId, element = getMessageElement(messageId)) {
     const index = Number(messageId);
     const message = currentChat()?.[index];
-    const element = getMessageElement(messageId);
     if (!message || !element || message.is_user || message.is_system || element.getAttribute('is_user') === 'true') return;
     const block = element.querySelector('.mes_block');
     if (!block) return;
 
     const signature = String(message.swipe_id ?? 0) + ':' + getActiveReplyText(message);
     let player = element.querySelector('.tavo-st-player');
-    if (!player) player = createPlayer();
+    if (!playerViews.has(player)) {
+        player?.remove();
+        player = createPlayer();
+    }
     if (player.parentElement !== block) block.append(player);
-    if (player.dataset.signature && player.dataset.signature !== signature &&
+    const view = playerViews.get(player);
+    if (view.signature && view.signature !== signature &&
         activeSession?.messageId === index) stopSession('切换了回复');
-    player.dataset.signature = signature;
+    view.signature = signature;
     player.dataset.messageId = String(index);
 }
 
 function refreshAllPlayers() {
-    for (let index = 0; index < (currentChat()?.length || 0); index++) {
-        refreshMessagePlayer(index);
+    for (const element of document.querySelectorAll('#chat .mes[mesid]')) {
+        refreshMessagePlayer(element.getAttribute('mesid'), element);
     }
+}
+
+function setLabel(element, text) {
+    if (element.textContent !== text) element.textContent = text;
 }
 
 function updatePlayer(player, state, detail, ready, total, title = '语音朗读') {
     if (!player?.isConnected) return;
-    player.dataset.state = state;
-    const button = player.querySelector('.tavo-st-play');
-    const running = state !== 'idle' && state !== 'paused';
-    button.dataset.icon = running ? 'pause' : 'play';
-    button.title = running ? '暂停' : (state === 'paused' ? '继续播放' : '播放语音');
-    button.setAttribute('aria-label', button.title);
-    player.querySelector('.tavo-st-progress').disabled = state === 'idle';
-    player.querySelector('.tavo-st-title').textContent = title;
-    player.querySelector('.tavo-st-detail').textContent = detail || playbackModeLabel();
+    if (player.dataset.state !== state) {
+        player.dataset.state = state;
+        const button = player.querySelector('.tavo-st-play');
+        const running = state !== 'idle' && state !== 'paused';
+        button.dataset.icon = running ? 'pause' : 'play';
+        button.title = running ? '暂停' : (state === 'paused' ? '继续播放' : '播放语音');
+        button.setAttribute('aria-label', button.title);
+        player.querySelector('.tavo-st-progress').disabled = state === 'idle';
+    }
+    setLabel(player.querySelector('.tavo-st-title'), title);
+    setLabel(player.querySelector('.tavo-st-detail'), detail || playbackModeLabel());
     updateReadyCount(player, ready, total);
 }
 
 function updateReadyCount(player, ready, total) {
-    player.querySelector('.tavo-st-ready').textContent = total ? '已就绪 ' + ready + '/' + total : '';
+    setLabel(player.querySelector('.tavo-st-ready'), total ? '已就绪 ' + ready + '/' + total : '');
 }
 
 function renderSession(session) {
@@ -396,9 +414,18 @@ function renderSession(session) {
 
 function setSessionPhase(session, phase, title) {
     if (activeSession !== session || session.signal.aborted) return;
+    clearTimeout(session.loadingTimer);
     session.phase = phase;
     session.title = title;
     renderSession(session);
+}
+
+function showBufferingIfSlow(session) {
+    // Don't flash a loading title between two clips already in memory.
+    clearTimeout(session.loadingTimer);
+    session.loadingTimer = setTimeout(() => {
+        setSessionPhase(session, 'loading', '正在衔接下一段');
+    }, 150);
 }
 
 function unlockAudio() {
@@ -867,23 +894,22 @@ function waitMs(milliseconds, signal) {
     });
 }
 
-async function playPauseSegment(session, seconds, initialElapsed = 0) {
-    const duration = Math.max(0, Number(seconds) || 0) * 1000;
-    let elapsed = Math.min(duration, Math.max(0, Number(initialElapsed) || 0) * 1000);
-    session.pauseElapsed = elapsed / 1000;
-    updateAudioProgress(session);
-    while (elapsed < duration) {
+function pausePosition(session) {
+    return session.pauseStart == null ? session.pauseElapsed
+        : session.pauseElapsed + (performance.now() - session.pauseStart) / 1000;
+}
+
+async function playPauseSegment(session, seconds) {
+    const duration = Math.max(0, Number(seconds) || 0);
+    while (session.pauseElapsed < duration) {
         await waitForResume(session);
-        const started = Date.now();
-        await waitMs(Math.min(duration - elapsed, 100), session.signal);
-        if (!session.paused) {
-            elapsed = Math.min(duration, elapsed + Date.now() - started);
-            session.pauseElapsed = elapsed / 1000;
-            updateAudioProgress(session);
-        }
+        session.pauseStart ??= performance.now();
+        startProgressFrames(session);
+        await waitMs(Math.min(100, (duration - session.pauseElapsed) * 1000), session.signal);
+        session.pauseElapsed = pausePosition(session);
+        session.pauseStart = null;
     }
-    session.pauseElapsed = duration / 1000;
-    updateAudioProgress(session);
+    session.pauseElapsed = duration;
 }
 
 async function playBlob(session, blob, startOffset, playing) {
@@ -946,7 +972,7 @@ async function playBlob(session, blob, startOffset, playing) {
             audio.addEventListener('error', onError, { once: true });
             session.signal.addEventListener('abort', onAbort, { once: true });
             session.audioStarted = true;
-            setSessionPhase(session, 'loading', '正在启动音频');
+            renderSession(session);
             playSessionAudio(session, error => {
                 if (activeSession === session) finish(error);
             });
@@ -989,12 +1015,21 @@ function waitForAudioMetadata(audio, signal, timeout = 1200) {
 }
 
 function setProgressDisplay(player, progress, current, total) {
-    const track = player.querySelector('.tavo-st-progress');
-    track.value = String(progress);
-    player.querySelector('.tavo-st-rail').style.setProperty('--tavo-progress', progress + '%');
+    const view = playerViews.get(player);
+    if (view.progress !== progress) {
+        view.progress = progress;
+        view.fill.style.transform = 'scaleX(' + progress / 100 + ')';
+        view.thumb.style.transform = 'translateX(' + progress + '%)';
+        const step = Math.round(progress * 10) / 10;
+        if (view.track.valueAsNumber !== step) view.track.valueAsNumber = step;
+    }
+    const second = Math.floor(current);
+    if (view.second === second && view.total === total) return;
+    view.second = second;
+    view.total = total;
     const time = formatTime(current) + ' / ' + formatTime(total);
-    player.querySelector('.tavo-st-time').textContent = time;
-    track.setAttribute('aria-valuetext', time);
+    setLabel(view.clock, time);
+    view.track.setAttribute('aria-valuetext', time);
 }
 
 function sessionTimeline(session) {
@@ -1014,6 +1049,58 @@ function isPlayerVisible(player) {
     return true;
 }
 
+function watchPlayer(session) {
+    // Only observe the route to the chat. Progress changes are below the player.
+    const observer = new MutationObserver(() => {
+        if (activeSession === session && !isPlayerVisible(session.player)) stopSession('已离开聊天');
+    });
+    for (let node = session.player; node; node = node.parentElement) {
+        observer.observe(node, {
+            childList: node !== session.player,
+            attributeFilter: ['class', 'style', 'hidden', 'aria-hidden']
+        });
+    }
+    // Scrolling past the message can suspend drawing without pausing speech.
+    const viewport = new IntersectionObserver(([entry]) => {
+        if (activeSession !== session) return;
+        session.offscreen = !entry.isIntersecting;
+        if (session.offscreen) {
+            cancelProgressFrame(session);
+        } else {
+            updateAudioProgress(session);
+            if (session.animating) startProgressFrames(session);
+        }
+    });
+    viewport.observe(session.player);
+    return () => {
+        observer.disconnect();
+        viewport.disconnect();
+    };
+}
+
+function cancelProgressFrame(session) {
+    if (session.frame != null) cancelAnimationFrame(session.frame);
+    session.frame = null;
+}
+
+function stopProgressFrames(session) {
+    session.animating = false;
+    cancelProgressFrame(session);
+}
+
+function startProgressFrames(session) {
+    if (session.frame != null || session.paused || session.signal.aborted || activeSession !== session) return;
+    session.animating = true;
+    if (session.offscreen) return;
+    const tick = () => {
+        session.frame = null;
+        if (session.paused || session.signal.aborted || activeSession !== session) return;
+        updateAudioProgress(session);
+        session.frame = requestAnimationFrame(tick);
+    };
+    session.frame = requestAnimationFrame(tick);
+}
+
 function toAudioTime(offset, timelineDuration, audioDuration) {
     return Math.min(offset / timelineDuration * audioDuration, Math.max(0, audioDuration - 0.05));
 }
@@ -1022,15 +1109,11 @@ function updateAudioProgress(session) {
     const audio = session.audio;
     const player = session.player;
     if (activeSession !== session || session.signal.aborted) return;
-    if (!isPlayerVisible(player)) {
-        stopSession('已离开聊天');
-        return;
-    }
     if (session.paused || player.dataset.seeking === 'true') return;
     const timeline = sessionTimeline(session);
     let offset = session.segmentOffset;
     if (session.segments[session.currentIndex]?.type === 'pause') {
-        offset = session.pauseElapsed;
+        offset = pausePosition(session);
     } else if (session.loadedSegmentIndex === session.currentIndex && audio.duration > 0) {
         offset = audio.currentTime / audio.duration * timeline.durations[session.currentIndex];
     }
@@ -1055,6 +1138,7 @@ function seekPlayback(player) {
     const progress = Number(track.value);
     const target = timelineTarget(timeline, progress);
     const segment = session.segments[target.index];
+    stopProgressFrames(session);
     setProgressDisplay(player, progress, target.current, target.total);
     setSessionPhase(session, 'loading', '正在跳转播放位置');
     if (target.index === session.currentIndex && session.audioStarted && session.loadedSegmentIndex === target.index &&
@@ -1073,6 +1157,7 @@ function stopSession(detail = '已停止') {
     if (!session) return;
     activeSession = null;
     session.stopped = true;
+    stopProgressFrames(session);
     session.controller.abort();
     session.audio.pause();
     session.audio.removeAttribute('src');
@@ -1095,10 +1180,19 @@ function playSessionAudio(session, fail) {
 function togglePause(session) {
     session.paused = !session.paused;
     if (session.paused) {
+        stopProgressFrames(session);
+        if (session.pauseStart != null) {
+            session.pauseElapsed = pausePosition(session);
+            session.pauseStart = null;
+        }
         session.audio.pause();
         setProgressDisplay(session.player, 0, 0, sessionTimeline(session).total);
         renderSession(session);
     } else {
+        if (session.inPauseSegment) {
+            session.pauseStart = performance.now();
+            startProgressFrames(session);
+        }
         renderSession(session);
         updateAudioProgress(session);
         for (const resume of session.resumeWaiters.splice(0)) resume();
@@ -1159,7 +1253,6 @@ async function startPlayback(player, messageId, forceRegenerate = false, startTa
     audio.preload = 'auto';
     const session = {
         messageId: Number(messageId),
-        signature: player.dataset.signature,
         player,
         audio,
         segments,
@@ -1183,17 +1276,19 @@ async function startPlayback(player, messageId, forceRegenerate = false, startTa
         audioStarted: false
     };
     activeSession = session;
-    audio.addEventListener('timeupdate', () => updateAudioProgress(session));
+    const unwatchPlayer = watchPlayer(session);
     const markPlaying = () => {
         if (!session.audioStarted || session.paused || audio.paused || audio.seeking) return;
         setSessionPhase(session, 'playing', '正在播放 ' + session.kind);
         updateAudioProgress(session);
+        startProgressFrames(session);
     };
     audio.addEventListener('playing', markPlaying);
     audio.addEventListener('seeked', markPlaying);
     audio.addEventListener('waiting', () => {
         if (audio.currentTime > 0 && session.audioStarted && !session.paused && !audio.seeking && !audio.ended) {
-            setSessionPhase(session, 'loading', '正在衔接下一段');
+            stopProgressFrames(session);
+            showBufferingIfSlow(session);
         }
     });
     renderSession(session);
@@ -1234,13 +1329,16 @@ async function startPlayback(player, messageId, forceRegenerate = false, startTa
                 if (segment.type === 'pause') {
                     setSessionPhase(session, 'playing', '正在播放 ' + session.kind);
                     playing();
-                    await playPauseSegment(session, segment.seconds, offset);
+                    session.inPauseSegment = true;
+                    await playPauseSegment(session, segment.seconds);
+                    session.inPauseSegment = false;
                 } else {
                     await playBlob(session, blob, offset, playing);
                 }
+                stopProgressFrames(session);
                 session.audioStarted = false;
                 updateAudioProgress(session);
-                if (index + 1 < segments.length) setSessionPhase(session, 'loading', '正在衔接下一段');
+                if (index + 1 < segments.length) showBufferingIfSlow(session);
             },
             {
                 waitForPlaying: true,
@@ -1277,6 +1375,9 @@ async function startPlayback(player, messageId, forceRegenerate = false, startTa
             }
         }
     } finally {
+        stopProgressFrames(session);
+        clearTimeout(session.loadingTimer);
+        unwatchPlayer();
         audio.pause();
         audio.removeAttribute('src');
         audio.load();
@@ -1419,19 +1520,6 @@ async function initialize() {
         if (eventTypes.CHAT_DELETED) context.eventSource.on(eventTypes.CHAT_DELETED, handleChatDeleted);
         if (eventTypes.GROUP_CHAT_DELETED) context.eventSource.on(eventTypes.GROUP_CHAT_DELETED, handleChatDeleted);
     }
-
-    // TauriTavern can hide the chat view without firing CHAT_CHANGED or a document
-    // visibility change. If the active player leaves the DOM, audio must stop.
-    const lifecycleObserver = new MutationObserver(() => {
-        const player = activeSession?.player;
-        if (player && !isPlayerVisible(player)) stopSession('已离开聊天');
-    });
-    lifecycleObserver.observe(document.body, {
-        childList: true,
-        subtree: true,
-        attributes: true,
-        attributeFilter: ['class', 'style', 'hidden', 'aria-hidden']
-    });
 
     refreshAllPlayers();
 }
