@@ -17,7 +17,7 @@ import {
     stripReadingBlocksFromMessage,
     timelinePosition,
     timelineTarget
-} from './core.js?v=0.3.9';
+} from './core.js?v=0.3.10';
 
 const DEFAULT_SETTINGS = {
     baseUrl: 'https://www.nengpa.com/v1',
@@ -1156,6 +1156,7 @@ function stopSession(detail = '已停止') {
     const session = activeSession;
     if (!session) return;
     activeSession = null;
+    session.releaseAudio();
     session.stopped = true;
     stopProgressFrames(session);
     session.controller.abort();
@@ -1170,14 +1171,91 @@ function stopSession(detail = '已停止') {
     updatePlayer(session.player, 'idle', detail, 0, 0);
 }
 
+// Request mixing only for the lifetime of this player, where supported.
+function allowMixedAudio() {
+    try {
+        const channel = navigator.audioSession;
+        if (channel?.type === 'auto') {
+            channel.type = 'ambient';
+            return () => {
+                try {
+                    if (channel.type === 'ambient') channel.type = 'auto';
+                } catch { /* The host may have disposed its audio session. */ }
+            };
+        }
+    } catch { /* Some WebViews expose a read-only audio session. */ }
+    return () => {};
+}
+
+// A system pause doesn't end the clip. Resume its existing URL and time without
+// advancing the queue. Limit retries even if the OS immediately pauses us again.
+function recoverAudio(session) {
+    const { audio } = session;
+    if (activeSession !== session || session.signal.aborted || session.paused ||
+        !session.audioStarted || !audio.paused || audio.ended || audio.error ||
+        session.recoveryTimer != null) return;
+    stopProgressFrames(session);
+    setSessionPhase(session, 'loading', '朗读中断，正在恢复');
+    if (document.hidden) return;
+    const now = performance.now();
+    if (now - session.lastRecovery > 5000) session.retries = 0;
+    if (session.retries >= 2) {
+        session.paused = true;
+        renderSession(session);
+        return;
+    }
+    const src = audio.src;
+    session.recoveryTimer = setTimeout(() => {
+        session.recoveryTimer = null;
+        if (activeSession !== session || session.signal.aborted || session.paused ||
+            document.hidden || audio.src !== src || !audio.paused || audio.ended || audio.error) return;
+        session.lastRecovery = performance.now();
+        session.retries++;
+        playSessionAudio(session, () => recoverAudio(session));
+    }, session.retries ? 650 : 160);
+}
+
+function cancelRecovery(session) {
+    clearTimeout(session.recoveryTimer);
+    session.recoveryTimer = null;
+}
+
+// A WebView may freeze the media clock without emitting a pause event.
+// Only inspect the current local blob, never a download or a scripted pause.
+function watchAudioClock(session) {
+    const { audio } = session;
+    let lastTime, lastIndex, unchanged = 0;
+    return setInterval(() => {
+        if (activeSession !== session || session.signal.aborted || session.paused ||
+            document.hidden || !session.audioStarted || audio.ended || audio.seeking ||
+            audio.error || audio.paused || session.player.dataset.seeking) {
+            unchanged = 0;
+            lastTime = undefined;
+            return;
+        }
+        unchanged = lastIndex === session.currentIndex && audio.currentTime === lastTime ? unchanged + 1 : 0;
+        lastTime = audio.currentTime;
+        lastIndex = session.currentIndex;
+        if (unchanged >= 2) {
+            unchanged = 0;
+            audio.pause();
+            recoverAudio(session);
+        }
+    }, 850);
+}
+
 function playSessionAudio(session, fail) {
+    const src = session.audio.src;
     void session.audio.play().catch(error => {
-        // Pausing can interrupt a pending play() before the browser starts audio.
-        if (error.name !== 'AbortError') fail(error);
+        if (activeSession !== session || session.signal.aborted || session.paused || session.audio.src !== src) return;
+        if (error.name === 'AbortError' || error.name === 'NotAllowedError') recoverAudio(session);
+        else fail(error);
     });
 }
 
 function togglePause(session) {
+    cancelRecovery(session);
+    session.retries = 0;
     session.paused = !session.paused;
     if (session.paused) {
         stopProgressFrames(session);
@@ -1273,17 +1351,27 @@ async function startPlayback(player, messageId, forceRegenerate = false, startTa
         currentIndex: Math.min(startTarget?.index ?? 0, segments.length - 1),
         pauseElapsed: 0,
         segmentOffset: startTarget?.offset ?? 0,
-        audioStarted: false
+        audioStarted: false,
+        retries: 0,
+        lastRecovery: 0,
+        releaseAudio: allowMixedAudio()
     };
     activeSession = session;
+    const clockTimer = watchAudioClock(session);
     const unwatchPlayer = watchPlayer(session);
     const markPlaying = () => {
-        if (!session.audioStarted || session.paused || audio.paused || audio.seeking) return;
+        if (activeSession !== session || session.signal.aborted || !session.audioStarted || audio.paused || audio.seeking) return;
+        if (session.paused) {
+            audio.pause();
+            return;
+        }
+        cancelRecovery(session);
         setSessionPhase(session, 'playing', '正在播放 ' + session.kind);
         updateAudioProgress(session);
         startProgressFrames(session);
     };
     audio.addEventListener('playing', markPlaying);
+    audio.addEventListener('pause', () => recoverAudio(session));
     audio.addEventListener('seeked', markPlaying);
     audio.addEventListener('waiting', () => {
         if (audio.currentTime > 0 && session.audioStarted && !session.paused && !audio.seeking && !audio.ended) {
@@ -1376,6 +1464,9 @@ async function startPlayback(player, messageId, forceRegenerate = false, startTa
         }
     } finally {
         stopProgressFrames(session);
+        cancelRecovery(session);
+        clearInterval(clockTimer);
+        if (!session.stopped) session.releaseAudio();
         clearTimeout(session.loadingTimer);
         unwatchPlayer();
         audio.pause();
@@ -1507,7 +1598,8 @@ async function initialize() {
         if (activeSession) stopSession('已停止');
     };
     document.addEventListener('visibilitychange', () => {
-        if (document.visibilityState === 'hidden') stopWhenLeaving();
+        // Switching to the music app is not a chat change.
+        if (!document.hidden && activeSession) recoverAudio(activeSession);
     });
     window.addEventListener('pagehide', stopWhenLeaving);
     window.addEventListener('beforeunload', stopWhenLeaving);
